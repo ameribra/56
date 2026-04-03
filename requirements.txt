@@ -1,0 +1,7 @@
+Flask
+Pillow
+requests
+edge-tts
+google-genai
+openai
+gunicorn

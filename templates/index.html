@@ -1,0 +1,184 @@
+<!DOCTYPE html>
+<html lang="ar">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>قارئ ذكي</title>
+
+<style>
+body { margin:0; background:black; overflow:hidden; }
+video { width:100vw; height:100vh; object-fit:cover; }
+#overlay {
+ position:absolute; bottom:0; width:100%;
+ background:rgba(0,0,0,0.6); color:white;
+ padding:20px; text-align:center;
+}
+#status {
+ position:absolute; top:10px; width:100%;
+ text-align:center; color:white;
+}
+</style>
+</head>
+
+<body>
+
+<video id="camera" autoplay playsinline muted></video>
+<div id="status">جاري التشغيل...</div>
+<div id="overlay">...</div>
+
+<script>
+const video = document.getElementById("camera");
+const overlay = document.getElementById("overlay");
+const status = document.getElementById("status");
+window.onload = () => {
+    welcomeVoice();
+};
+let currentAudio = null;
+let lastText = "";
+let mode = "read"; // يبدأ قراءة
+let isProcessing = false;
+
+// =====================
+// كامرة
+// =====================
+async function startCamera(){
+ const stream = await navigator.mediaDevices.getUserMedia({video:true});
+ video.srcObject = stream;
+ startLoop();
+ startVoice();
+}
+
+function capture(){
+ const canvas = document.createElement("canvas");
+ canvas.width = video.videoWidth;
+ canvas.height = video.videoHeight;
+ canvas.getContext("2d").drawImage(video,0,0);
+ return new Promise(r=>canvas.toBlob(r,"image/jpeg"));
+}
+
+// =====================
+// المعالجة
+// =====================
+async function processFrame(){
+ if(isProcessing) return;
+ isProcessing=true;
+
+ try{
+  const blob = await capture();
+
+  const formData = new FormData();
+  formData.append("image", blob);
+  formData.append("mode", mode);
+
+  const res = await fetch("/process",{method:"POST",body:formData});
+  const data = await res.json();
+
+  if(data.error){
+    overlay.innerText = data.error;
+    isProcessing=false;
+    return;
+  }
+
+  overlay.innerText = data.text;
+  lastText = data.text;
+
+  if(currentAudio) currentAudio.pause();
+
+  currentAudio = new Audio(data.audio_url);
+  currentAudio.play();
+
+ }catch(e){
+  overlay.innerText="خطأ";
+ }
+
+ // انتظر الصوت
+ if(currentAudio){
+  await new Promise(r=>currentAudio.onended=r);
+ }
+
+ isProcessing=false;
+}
+
+// =====================
+// حلقة مستمرة
+// =====================
+async function startLoop(){
+ while(true){
+  await processFrame();
+  await new Promise(r=>setTimeout(r,500));
+ }
+}
+
+// =====================
+// أوامر صوتية
+// =====================
+function startVoice(){
+ const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+ if(!SpeechRecognition) return;
+
+ const rec = new SpeechRecognition();
+ rec.lang="ar";
+ rec.continuous=true;
+
+ rec.onresult = (e)=>{
+  const text = e.results[e.results.length-1][0].transcript;
+  console.log(text);
+
+  if(text.includes("كرر")){
+    speak(lastText);
+  }
+
+  if(text.includes("اوصف") || text.includes("شنو")){
+    mode="describe";
+    status.innerText="وضع وصف";
+  }
+
+  if(text.includes("اقرأ") || text.includes("اقرالي")){
+    mode="read";
+    status.innerText="وضع قراءة";
+  }
+ };
+
+ rec.start();
+}
+
+// =====================
+// إعادة نطق
+// =====================
+function speak(text){
+ if(currentAudio) currentAudio.pause();
+
+ const u = new SpeechSynthesisUtterance(text);
+ u.lang="ar";
+ speechSynthesis.speak(u);
+}
+
+// =====================
+// ضغطتين للشاشة
+// =====================
+let lastTap = 0;
+document.body.addEventListener("click", async () => {
+
+    // أول ضغطة: صوت ترحيبي
+    if (!started) {
+        speechSynthesis.speak(
+            new SpeechSynthesisUtterance("تم تشغيل النظام")
+        );
+    }
+ lastTap = now;
+});
+function welcomeVoice() {
+    if (!("speechSynthesis" in window)) return;
+
+    const msg = new SpeechSynthesisUtterance("للبدء اضغط على الشاشة");
+    msg.lang = "ar";
+    msg.rate = 1;
+
+    speechSynthesis.speak(msg);
+}
+startCamera();
+
+</script>
+
+</body>
+</html>
