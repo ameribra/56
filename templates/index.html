@@ -1,184 +1,386 @@
 <!DOCTYPE html>
 <html lang="ar">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>قارئ ذكي</title>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>قارئ ذكي</title>
 
-<style>
-body { margin:0; background:black; overflow:hidden; }
-video { width:100vw; height:100vh; object-fit:cover; }
-#overlay {
- position:absolute; bottom:0; width:100%;
- background:rgba(0,0,0,0.6); color:white;
- padding:20px; text-align:center;
-}
-#status {
- position:absolute; top:10px; width:100%;
- text-align:center; color:white;
-}
-</style>
+    <style>
+        body {
+            margin: 0;
+            background: black;
+            overflow: hidden;
+            font-family: sans-serif;
+            touch-action: manipulation;
+        }
+
+        video {
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            background: black;
+        }
+
+        #status {
+            position: absolute;
+            top: 12px;
+            left: 50%;
+            transform: translateX(-50%);
+            color: white;
+            background: rgba(0, 0, 0, 0.45);
+            padding: 10px 16px;
+            border-radius: 12px;
+            font-size: 18px;
+            z-index: 20;
+        }
+
+        #overlay {
+            position: absolute;
+            bottom: 0;
+            left: 0;
+            width: 100%;
+            box-sizing: border-box;
+            min-height: 90px;
+            padding: 18px;
+            background: rgba(0, 0, 0, 0.65);
+            color: white;
+            text-align: center;
+            font-size: 22px;
+            line-height: 1.6;
+            z-index: 20;
+        }
+
+        #startScreen {
+            position: fixed;
+            inset: 0;
+            background: rgba(0, 0, 0, 0.92);
+            color: white;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            text-align: center;
+            padding: 24px;
+            z-index: 50;
+            font-size: 28px;
+            line-height: 1.8;
+        }
+    </style>
 </head>
-
 <body>
 
-<video id="camera" autoplay playsinline muted></video>
-<div id="status">جاري التشغيل...</div>
-<div id="overlay">...</div>
+    <div id="startScreen">للبدء اضغط على الشاشة</div>
+    <video id="camera" autoplay playsinline muted></video>
+    <div id="status">بانتظار التفعيل</div>
+    <div id="overlay">اضغط على الشاشة لتفعيل الكامرة</div>
 
-<script>
-const video = document.getElementById("camera");
-const overlay = document.getElementById("overlay");
-const status = document.getElementById("status");
-window.onload = () => {
-    welcomeVoice();
-};
-let currentAudio = null;
-let lastText = "";
-let mode = "read"; // يبدأ قراءة
-let isProcessing = false;
+    <script>
+        const video = document.getElementById("camera");
+        const overlay = document.getElementById("overlay");
+        const status = document.getElementById("status");
+        const startScreen = document.getElementById("startScreen");
 
-// =====================
-// كامرة
-// =====================
-async function startCamera(){
- const stream = await navigator.mediaDevices.getUserMedia({video:true});
- video.srcObject = stream;
- startLoop();
- startVoice();
-}
+        let started = false;
+        let currentAudio = null;
+        let lastText = "";
+        let mode = "read";
+        let isProcessing = false;
+        let recognition = null;
+        let describeNextFrame = false;
 
-function capture(){
- const canvas = document.createElement("canvas");
- canvas.width = video.videoWidth;
- canvas.height = video.videoHeight;
- canvas.getContext("2d").drawImage(video,0,0);
- return new Promise(r=>canvas.toBlob(r,"image/jpeg"));
-}
+        function speakWelcome() {
+            if (!("speechSynthesis" in window)) return;
+            window.speechSynthesis.cancel();
+            const msg = new SpeechSynthesisUtterance("للبدء اضغط على الشاشة");
+            msg.lang = "ar";
+            msg.rate = 1;
+            window.speechSynthesis.speak(msg);
+        }
 
-// =====================
-// المعالجة
-// =====================
-async function processFrame(){
- if(isProcessing) return;
- isProcessing=true;
+        async function startCamera() {
+            let stream = null;
 
- try{
-  const blob = await capture();
+            // نحاول أولًا بالكامرة الخلفية بشكل قوي
+            const tries = [
+                { video: { facingMode: { exact: "environment" } }, audio: false },
+                { video: { facingMode: { ideal: "environment" } }, audio: false },
+                { video: { facingMode: "environment" }, audio: false },
+                { video: true, audio: false }
+            ];
 
-  const formData = new FormData();
-  formData.append("image", blob);
-  formData.append("mode", mode);
+            for (const constraints of tries) {
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    break;
+                } catch (e) {
+                    console.log("camera try failed", e);
+                }
+            }
 
-  const res = await fetch("/process",{method:"POST",body:formData});
-  const data = await res.json();
+            if (!stream) {
+                throw new Error("تعذر تشغيل الكامرة");
+            }
 
-  if(data.error){
-    overlay.innerText = data.error;
-    isProcessing=false;
-    return;
-  }
+            video.srcObject = stream;
+            await video.play();
 
-  overlay.innerText = data.text;
-  lastText = data.text;
+            status.innerText = "وضع قراءة";
+            overlay.innerText = "وجّه الكامرة نحو النص";
+        }
 
-  if(currentAudio) currentAudio.pause();
+        function captureImage() {
+            return new Promise((resolve, reject) => {
+                if (!video.videoWidth || !video.videoHeight) {
+                    reject(new Error("الكامرة غير جاهزة"));
+                    return;
+                }
 
-  currentAudio = new Audio(data.audio_url);
-  currentAudio.play();
+                const canvas = document.createElement("canvas");
+                canvas.width = video.videoWidth;
+                canvas.height = video.videoHeight;
 
- }catch(e){
-  overlay.innerText="خطأ";
- }
+                const ctx = canvas.getContext("2d");
+                ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
 
- // انتظر الصوت
- if(currentAudio){
-  await new Promise(r=>currentAudio.onended=r);
- }
+                canvas.toBlob((blob) => {
+                    if (!blob) {
+                        reject(new Error("فشل التقاط الصورة"));
+                        return;
+                    }
+                    resolve(blob);
+                }, "image/jpeg", 0.9);
+            });
+        }
 
- isProcessing=false;
-}
+        function vibrate(pattern) {
+            if (navigator.vibrate) navigator.vibrate(pattern);
+        }
 
-// =====================
-// حلقة مستمرة
-// =====================
-async function startLoop(){
- while(true){
-  await processFrame();
-  await new Promise(r=>setTimeout(r,500));
- }
-}
+        async function playAudio(url) {
+            if (currentAudio) {
+                currentAudio.pause();
+                currentAudio.currentTime = 0;
+            }
 
-// =====================
-// أوامر صوتية
-// =====================
-function startVoice(){
- const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
- if(!SpeechRecognition) return;
+            currentAudio = new Audio(url);
 
- const rec = new SpeechRecognition();
- rec.lang="ar";
- rec.continuous=true;
+            try {
+                await currentAudio.play();
+            } catch (e) {
+                console.log("audio play failed", e);
+            }
 
- rec.onresult = (e)=>{
-  const text = e.results[e.results.length-1][0].transcript;
-  console.log(text);
+            await new Promise((resolve) => {
+                currentAudio.onended = resolve;
+                currentAudio.onerror = resolve;
+            });
+        }
 
-  if(text.includes("كرر")){
-    speak(lastText);
-  }
+        async function processFrame() {
+            if (isProcessing) return;
+            isProcessing = true;
 
-  if(text.includes("اوصف") || text.includes("شنو")){
-    mode="describe";
-    status.innerText="وضع وصف";
-  }
+            try {
+                const imageBlob = await captureImage();
+                const formData = new FormData();
 
-  if(text.includes("اقرأ") || text.includes("اقرالي")){
-    mode="read";
-    status.innerText="وضع قراءة";
-  }
- };
+                const currentMode = describeNextFrame ? "describe" : "read";
 
- rec.start();
-}
+                formData.append("image", imageBlob, "capture.jpg");
+                formData.append("mode", currentMode);
 
-// =====================
-// إعادة نطق
-// =====================
-function speak(text){
- if(currentAudio) currentAudio.pause();
+                if (currentMode === "describe") {
+                    status.innerText = "وضع وصف";
+                } else {
+                    status.innerText = "وضع قراءة";
+                }
 
- const u = new SpeechSynthesisUtterance(text);
- u.lang="ar";
- speechSynthesis.speak(u);
-}
+                const res = await fetch("/process", {
+                    method: "POST",
+                    body: formData
+                });
 
-// =====================
-// ضغطتين للشاشة
-// =====================
-let lastTap = 0;
-document.body.addEventListener("click", async () => {
+                const data = await res.json();
 
-    // أول ضغطة: صوت ترحيبي
-    if (!started) {
-        speechSynthesis.speak(
-            new SpeechSynthesisUtterance("تم تشغيل النظام")
-        );
-    }
- lastTap = now;
-});
-function welcomeVoice() {
-    if (!("speechSynthesis" in window)) return;
+                if (!res.ok || data.error) {
+                    overlay.innerText = data.error || "صار خطأ أثناء المعالجة";
+                    isProcessing = false;
+                    return;
+                }
 
-    const msg = new SpeechSynthesisUtterance("للبدء اضغط على الشاشة");
-    msg.lang = "ar";
-    msg.rate = 1;
+                const text = (data.text || "").trim();
+                if (!text) {
+                    overlay.innerText = "ماكو نتيجة";
+                    isProcessing = false;
+                    return;
+                }
 
-    speechSynthesis.speak(msg);
-}
-startCamera();
+                overlay.innerText = text;
 
-</script>
+                if (currentMode === "read" && text !== "النص غير واضح." && text !== lastText) {
+                    vibrate([100, 60, 100]);
+                }
+
+                lastText = text;
+
+                if (data.audio_url) {
+                    await playAudio(data.audio_url);
+                }
+
+                if (describeNextFrame) {
+                    describeNextFrame = false;
+                    status.innerText = "رجع إلى وضع القراءة";
+                }
+
+            } catch (err) {
+                console.log(err);
+                overlay.innerText = "خطأ بالاتصال أو الكامرة";
+            } finally {
+                isProcessing = false;
+            }
+        }
+
+        async function startLoop() {
+            while (true) {
+                await processFrame();
+                await new Promise(r => setTimeout(r, 900));
+            }
+        }
+
+        function triggerDescribe() {
+            describeNextFrame = true;
+            status.innerText = "سيتم الوصف الآن";
+            vibrate([150, 70, 150]);
+        }
+
+        function triggerRead() {
+            describeNextFrame = false;
+            status.innerText = "وضع قراءة";
+        }
+
+        function repeatLastText() {
+            if (!lastText) return;
+
+            if ("speechSynthesis" in window) {
+                window.speechSynthesis.cancel();
+                const msg = new SpeechSynthesisUtterance(lastText);
+                msg.lang = "ar";
+                window.speechSynthesis.speak(msg);
+            }
+        }
+
+        function startVoiceCommands() {
+            const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+            if (!SpeechRecognition) {
+                console.log("speech recognition not supported");
+                return;
+            }
+
+            recognition = new SpeechRecognition();
+            recognition.lang = "ar";
+            recognition.continuous = true;
+            recognition.interimResults = false;
+
+            recognition.onresult = (event) => {
+                const spoken = event.results[event.results.length - 1][0].transcript.trim();
+                console.log("heard:", spoken);
+
+                if (
+                    spoken.includes("اوصف") ||
+                    spoken.includes("وصف") ||
+                    spoken.includes("شنو كدامي") ||
+                    spoken.includes("اشرحلي")
+                ) {
+                    triggerDescribe();
+                    return;
+                }
+
+                if (
+                    spoken.includes("اقرالي") ||
+                    spoken.includes("اقرأ") ||
+                    spoken.includes("اقره")
+                ) {
+                    triggerRead();
+                    return;
+                }
+
+                if (
+                    spoken.includes("كرر") ||
+                    spoken.includes("اعد") ||
+                    spoken.includes("مرة ثانية")
+                ) {
+                    repeatLastText();
+                }
+            };
+
+            recognition.onend = () => {
+                setTimeout(() => {
+                    try {
+                        recognition.start();
+                    } catch (_) {}
+                }, 700);
+            };
+
+            recognition.onerror = (e) => {
+                console.log("voice error", e);
+            };
+
+            try {
+                recognition.start();
+            } catch (_) {}
+        }
+
+        async function bootApp() {
+            if (started) return;
+            started = true;
+
+            startScreen.style.display = "none";
+            overlay.innerText = "جاري تشغيل الكامرة...";
+            status.innerText = "انتظر...";
+
+            try {
+                await startCamera();
+                startVoiceCommands();
+                startLoop();
+            } catch (e) {
+                console.log(e);
+                overlay.innerText = "فشل تشغيل الكامرة. تأكد من السماح بالكامرة";
+                status.innerText = "فشل التشغيل";
+                started = false;
+                startScreen.style.display = "flex";
+            }
+        }
+
+        // أول مرة: صوت ترحيبي
+        window.addEventListener("load", () => {
+            setTimeout(() => {
+                speakWelcome();
+            }, 300);
+        });
+
+        // أول ضغطة تشغل النظام
+        document.body.addEventListener("click", async () => {
+            if (!started) {
+                await bootApp();
+            }
+        });
+
+        // ضغطتين للوصف
+        document.body.addEventListener("dblclick", (e) => {
+            e.preventDefault();
+            if (started) triggerDescribe();
+        });
+
+        // دعم أفضل للموبايل
+        let lastTap = 0;
+        document.body.addEventListener("touchend", (e) => {
+            const now = Date.now();
+            if (now - lastTap < 350) {
+                e.preventDefault();
+                if (started) triggerDescribe();
+            }
+            lastTap = now;
+        }, { passive: false });
+    </script>
 
 </body>
 </html>
