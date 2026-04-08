@@ -43,21 +43,21 @@ alibaba_client = (
 
 
 # =========================
-# Image preprocessing
+# Helpers
 # =========================
 def preprocess(image_bytes: bytes) -> bytes:
     img = Image.open(io.BytesIO(image_bytes)).convert("L")
+
     img = ImageOps.autocontrast(img)
+    img = ImageEnhance.Contrast(img).enhance(3.0)
     img = img.filter(ImageFilter.MedianFilter(size=3))
     img = img.filter(ImageFilter.SHARPEN)
-    img = ImageEnhance.Contrast(img).enhance(2.2)
 
-    threshold = 155
-    img = img.point(lambda p: 255 if p > threshold else 0)
+    img = img.point(lambda p: 255 if p > 140 else 0)
+    img = img.resize((img.width * 3, img.height * 3))
 
-    img = img.resize((img.width * 2, img.height * 2))
     out = io.BytesIO()
-    img.save(out, format="JPEG", quality=90)
+    img.save(out, format="JPEG", quality=95)
     return out.getvalue()
 
 
@@ -123,9 +123,12 @@ def read_text_with_gemini(image_bytes: bytes) -> str:
     processed = preprocess(image_bytes)
 
     prompt = (
-        "اقرأ النص العربي أو الإنجليزي الظاهر في الصورة فقط. "
-        "لا تشرح، لا تلخص، لا تضف ملاحظات. "
-        "إذا كان النص غير واضح جدًا قل فقط: النص غير واضح."
+        "اقرأ النص الموجود في الصورة بدقة عالية جدا. "
+        "الصورة تحتوي غالبا على ورقة أو شاشة فيها نص عربي أو إنجليزي أو أرقام. "
+        "اقرأ كل الأسطر كما هي بدون شرح. "
+        "إذا يوجد أرقام أو نقاط أو ترتيب مثل 1- 2- 3- اذكرها. "
+        "إذا يوجد اسم منتج أو موديل أو قدرة كهربائية أو فولتية فاذكرها كما هي. "
+        "لا تقل النص غير واضح إلا إذا فعلا لا يوجد نص مقروء."
     )
 
     response = gemini_client.models.generate_content(
@@ -173,15 +176,18 @@ def read_text_with_openrouter(image_bytes: bytes) -> str:
                         {
                             "type": "text",
                             "text": (
-                                "اقرأ النص العربي أو الإنجليزي الظاهر في الصورة فقط. "
-                                "لا تشرح، لا تضف ملاحظات، وإذا كان غير واضح قل فقط: النص غير واضح."
+                                "اقرأ النص الموجود في الصورة بدقة عالية. "
+                                "اقرأ العربي والإنجليزي والأرقام كما هي. "
+                                "إذا يوجد اسم منتج أو موديل أو قدرة كهربائية فاذكرها. "
+                                "لا تشرح ولا تضف أي تعليق. "
+                                "لا تقل النص غير واضح إلا إذا فعلا لا يوجد نص مقروء."
                             ),
                         },
                         {"type": "image_url", "image_url": {"url": data_url}},
                     ],
                 }
             ],
-            "temperature": 0.1,
+            "temperature": 0.0,
         },
         timeout=60,
     )
@@ -239,7 +245,7 @@ def describe_with_openrouter(image_bytes: bytes) -> str:
 
 
 # =========================
-# Alibaba Model Studio
+# Alibaba
 # =========================
 def read_or_describe_with_alibaba(image_bytes: bytes, mode: str = "read") -> str:
     if not alibaba_client:
@@ -252,8 +258,10 @@ def read_or_describe_with_alibaba(image_bytes: bytes, mode: str = "read") -> str
         prompt = "صف هذه الصورة باختصار شديد وبأسلوب عملي لشخص كفيف."
     else:
         prompt = (
-            "اقرأ النص العربي أو الإنجليزي الظاهر في الصورة فقط. "
-            "لا تشرح ولا تضف ملاحظات. وإذا كان النص غير واضح قل فقط: النص غير واضح."
+            "اقرأ النص الموجود في الصورة بدقة. "
+            "اقرأ العربي والإنجليزي والأرقام كما هي. "
+            "لا تشرح ولا تضف تعليقات. "
+            "لا تقل النص غير واضح إلا إذا فعلا لا يوجد نص مقروء."
         )
 
     response = alibaba_client.chat.completions.create(
@@ -278,13 +286,14 @@ def read_or_describe_with_alibaba(image_bytes: bytes, mode: str = "read") -> str
 
 
 # =========================
-# Build speech
+# Build scene speech
 # =========================
 def build_message_from_scene(data: dict) -> str:
     scene_type = (data.get("scene_type") or "general").strip()
 
     if scene_type == "text":
-        return (data.get("text_content") or "النص غير واضح").strip()
+        text = (data.get("text_content") or "").strip()
+        return text or "النص غير واضح."
 
     if scene_type == "medicine":
         parts = [
@@ -297,20 +306,20 @@ def build_message_from_scene(data: dict) -> str:
             ).strip(),
         ]
         result = " ".join([p for p in parts if p]).strip()
-        return result or "تم اكتشاف دواء لكن التفاصيل غير واضحة"
+        return result or "تم اكتشاف دواء لكن التفاصيل غير واضحة."
 
     if scene_type == "street":
-        return (data.get("street_info") or "يوجد شارع").strip()
+        return (data.get("street_info") or "يوجد شارع.").strip()
 
     if scene_type == "store":
         name = (data.get("store_name") or "").strip()
-        return f"محل {name}".strip() if name else "توجد واجهة محل"
+        return f"محل {name}".strip() if name else "توجد واجهة محل."
 
-    return (data.get("priority_message") or "المشهد غير واضح").strip()
+    return (data.get("priority_message") or "المشهد غير واضح.").strip()
 
 
 # =========================
-# Fallback logic
+# Fallbacks
 # =========================
 def process_with_fallbacks(image_bytes: bytes, mode: str) -> str:
     gemini_error = None
@@ -319,21 +328,25 @@ def process_with_fallbacks(image_bytes: bytes, mode: str) -> str:
 
     if mode == "describe":
         try:
+            print("Trying Gemini describe...")
             data = analyze_scene_with_gemini(image_bytes)
             text = build_message_from_scene(data)
             if text:
+                print("Gemini describe success")
                 return text
         except Exception as exc:
             gemini_error = str(exc)
             print("Gemini describe failed:", gemini_error)
 
         try:
+            print("Trying OpenRouter describe...")
             return describe_with_openrouter(image_bytes)
         except Exception as exc:
             openrouter_error = str(exc)
             print("OpenRouter describe failed:", openrouter_error)
 
         try:
+            print("Trying Alibaba describe...")
             return read_or_describe_with_alibaba(image_bytes, mode="describe")
         except Exception as exc:
             alibaba_error = str(exc)
@@ -347,18 +360,21 @@ def process_with_fallbacks(image_bytes: bytes, mode: str) -> str:
         )
 
     try:
+        print("Trying Gemini read...")
         return read_text_with_gemini(image_bytes)
     except Exception as exc:
         gemini_error = str(exc)
         print("Gemini read failed:", gemini_error)
 
     try:
+        print("Trying OpenRouter read...")
         return read_text_with_openrouter(image_bytes)
     except Exception as exc:
         openrouter_error = str(exc)
         print("OpenRouter read failed:", openrouter_error)
 
     try:
+        print("Trying Alibaba read...")
         return read_or_describe_with_alibaba(image_bytes, mode="read")
     except Exception as exc:
         alibaba_error = str(exc)
@@ -383,6 +399,66 @@ def speak(text: str) -> str:
 
 
 # =========================
+# API Debug
+# =========================
+def test_gemini():
+    if not gemini_client:
+        return {"configured": False, "ok": False, "error": "GEMINI_API_KEY missing"}
+
+    try:
+        response = gemini_client.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=["قل كلمة: تم"],
+        )
+        text = (getattr(response, "text", "") or "").strip()
+        return {"configured": True, "ok": True, "response": text}
+    except Exception as exc:
+        return {"configured": True, "ok": False, "error": str(exc)}
+
+
+def test_openrouter():
+    if not OPENROUTER_API_KEY:
+        return {"configured": False, "ok": False, "error": "OPENROUTER_API_KEY missing"}
+
+    try:
+        response = requests.post(
+            "https://openrouter.ai/api/v1/chat/completions",
+            headers={
+                "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+                "Content-Type": "application/json",
+            },
+            json={
+                "model": OPENROUTER_MODEL,
+                "messages": [{"role": "user", "content": "قل كلمة: تم"}],
+                "temperature": 0,
+            },
+            timeout=30,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        text = payload["choices"][0]["message"]["content"].strip()
+        return {"configured": True, "ok": True, "response": text}
+    except Exception as exc:
+        return {"configured": True, "ok": False, "error": str(exc)}
+
+
+def test_alibaba():
+    if not alibaba_client:
+        return {"configured": False, "ok": False, "error": "ALIBABA_API_KEY missing"}
+
+    try:
+        response = alibaba_client.chat.completions.create(
+            model=ALIBABA_MODEL,
+            messages=[{"role": "user", "content": "قل كلمة: تم"}],
+            temperature=0,
+        )
+        text = (response.choices[0].message.content or "").strip()
+        return {"configured": True, "ok": True, "response": text}
+    except Exception as exc:
+        return {"configured": True, "ok": False, "error": str(exc)}
+
+
+# =========================
 # Routes
 # =========================
 @app.route("/")
@@ -401,12 +477,33 @@ def get_audio():
     return send_file(path, mimetype="audio/mpeg")
 
 
+@app.route("/debug_keys")
+def debug_keys():
+    return jsonify({
+        "gemini": bool(GEMINI_API_KEY),
+        "openrouter": bool(OPENROUTER_API_KEY),
+        "alibaba": bool(ALIBABA_API_KEY),
+        "gemini_model": GEMINI_MODEL,
+        "openrouter_model": OPENROUTER_MODEL,
+        "alibaba_model": ALIBABA_MODEL,
+    })
+
+
+@app.route("/debug_providers")
+def debug_providers():
+    return jsonify({
+        "gemini": test_gemini(),
+        "openrouter": test_openrouter(),
+        "alibaba": test_alibaba(),
+    })
+
+
 @app.route("/process", methods=["POST"])
 def process():
     try:
         img_file = request.files.get("image")
         if not img_file:
-            return jsonify({"error": "ماكو صورة مرسلة"}), 400
+            return jsonify({"error": "ماكو صورة"}), 400
 
         image_bytes = img_file.read()
         mode = (request.form.get("mode") or "read").strip().lower()
